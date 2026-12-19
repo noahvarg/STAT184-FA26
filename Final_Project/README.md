@@ -1,51 +1,62 @@
-# Trading Activity and Liquidity in Kalshi's Biotech Prediction Markets
+# Liquidity, Mean Reversion, and Execution Risk in Kalshi Biotech Markets
 
-**Author:** Noah Varghese (njv5322)  
-**Data access date:** December 19, 2026  
-**Research question:** Across Kalshi's biotech events in 2026, are events with more trading activity associated with narrower quoted bid-ask spreads?
+**Noah Varghese | njv5322** · December 19, 2026
 
-## Repository files
+Research question: Do liquidity and short-horizon price-reversal patterns in Kalshi biotech event contracts provide evidence that a fee-aware liquidity-provision or overreaction-fade strategy could work?
 
-- `Final_Project_Report.qmd`: Quarto report with the full analysis code embedded in its R chunks.
-- `Final_Project_Report.pdf`: Rendered report.
-- `Final_Project_Code.R`: Equivalent standalone R analysis, diagnostics, and plot functions.
-- `data/kalshi_biotech_series.json`: Original series-list response.
-- `data/kalshi_market_responses.json`: Raw contract-list response objects and their request URLs.
-- `data/kalshi_daily_candlesticks.json.gz`: Raw daily-candle response objects and their request URLs, losslessly gzip-compressed to reduce repository size; the R code reads it directly.
+## Run in RStudio
 
-## Reproduce the project
-
-1. Install R (tested with R 4.5.0), [Quarto](https://quarto.org/docs/get-started/) (tested with 1.8.27), and a PDF-capable TeX distribution. With Quarto, you can use `quarto install tinytex` in a terminal.
-2. Install the required R packages once:
-
-   ```r
-   install.packages(c("jsonlite", "knitr", "rmarkdown"))
-   ```
-
-3. Open a terminal in the folder containing `Final_Project_Report.qmd` and the `data/` directory. Run:
+1. Download the **whole** Final_Project folder, including `data/`. Do not download only the R file. Open `Final_Project_Code.R` in RStudio and click **Source**. The script locates its data relative to its saved file, the current RStudio editor or working directory; alternatively set `Sys.setenv(KALSHI_DATA_DIR="/actual/path/to/data")`. It installs missing packages from CRAN (internet needed once).
+2. The packages are `dplyr`, `tidyr`, `purrr`, `httr2`, `jsonlite`, `data.table`, `ggplot2`, and `tibble`. The script prints inspection, joins, regression models, liquidity diagnostics, real replay metrics and deterministic execution tests; RStudio shows the plots. Analysis uses the included frozen data and makes **no API requests**.
+3. Render the PDF with [Quarto](https://quarto.org/docs/get-started/) and a LaTeX installation (`quarto install tinytex` if needed). Install `knitr` and `rmarkdown` for rendering. Open `Final_Project_Report.qmd` and click **Render**, or run these from the folder:
 
    ```bash
    Rscript Final_Project_Code.R
    quarto render Final_Project_Report.qmd --to pdf
    ```
 
-The R script prints inspection, cleaning, regression and sensitivity results. When run with Rscript, it generates `Analysis_Figures.pdf`; when sourced in RStudio, it displays the three plots in the Plots pane. The Quarto file reproduces the complete report and has actual R code chunks, not static screenshots. All required inputs are included in the repo; no API credentials or new downloads are needed.
-
-### Running in RStudio
-
-Download/extract **all** project files together, not only the R script. Open `Final_Project_Code.R` inside the `Final_Project` folder and click **Source**. The script automatically locates the accompanying data folder even if RStudio starts in a different working directory. If you move the data elsewhere, set its location first using `Sys.setenv(KALSHI_DATA_DIR = "/actual/path/to/data")`. The script installs jsonlite from CRAN if it is missing. To render the report, follow the Quarto setup above.
-
 ## Data provenance
 
-Publisher: KalshiEX LLC. Public API base: https://external-api.kalshi.com/trade-api/v2  
-Data accessed December 19, 2026. The requested candlestick period is March 24 through December 18, 2026 (UTC). Raw endpoint responses include the original field values, including the separate live and historical field conventions.
+All observations come from KalshiEX LLC's public [Trade API](https://docs.kalshi.com/), accessed December 19, 2026; base URL: https://external-api.kalshi.com/trade-api/v2. Each wrapper retains the request URL and underlying response (gzip is lossless).
 
-| Dataset | Documentation | Unit of observation | Key fields |
-|---|---|---|---|
-| Biotech series list | https://docs.kalshi.com/api-reference/market/get-series-list | One series template | Series ticker (text); title; category; tags |
-| Market contract metadata (live and archived) | https://docs.kalshi.com/api-reference/market/get-markets and https://docs.kalshi.com/api-reference/historical/get-historical-markets | One binary contract record | Market ticker, event ticker, series ticker (request context); open and close times (UTC); status and market type |
-| Daily market candlesticks (live and archived) | https://docs.kalshi.com/api-reference/market/batch-get-market-candlesticks and https://docs.kalshi.com/api-reference/historical/get-historical-market-candlesticks | One 1,440-minute market period | Market ticker, period-end Unix timestamp (seconds UTC), closing YES bid and ask (US dollars per contract), volume (contracts, including fractions) |
+| File | Source and row |
+|---|---|
+| data/kalshi_biotech_series.json | Biotech series list, current catalog; one series, ticker/title/tag |
+| data/kalshi_market_responses.json | Live + archive market metadata; one binary contract, ticker/event/open/close/status |
+| data/kalshi_daily_candlesticks.json.gz | Live + archive daily candles; one ticker-period, USD YES bid/ask, count volume; Mar 24–Dec 18 2026 |
+| data/kalshi_public_trades.json.gz | Live + archive trades for 12 retrospective volume-selected events, one executed trade with time, price, count, aggressor; valid prints Mar 25–Dec 18 2026 |
+| data/kalshi_orderbook_snapshots.json.gz | Three top-3 REST snapshots per eight active tickers, Dec 19 15:12:08–15:12:43 UTC; receipt times |
+| data/trade_sample.json | Exact selected tickers and selection rule, not an independent dataset |
+| data/catalyst_calendar_template.csv | **Empty input schema**, not research data. Fill only with contemporaneously verified public schedules. |
 
-The series response was downloaded from https://external-api.kalshi.com/trade-api/v2/series?tags=Biotech. The other raw files (including the gzip-compressed candlestick snapshot) are JSON arrays whose wrappers retain the actual full API URLs and unmodified parsed response objects, including empty results. A single test series was deliberately excluded from market queries. The data can be analyzed offline as a frozen snapshot; API responses obtained after the access date could change.
+The sources, observation units, exclusions and counts are explained in the report. The book and trade collection were independently fetched: the tiny snapshot window has no matched intervening trades, and the frozen research period does not contain a verified point-in-time catalyst calendar. **No genuine strategy fills are asserted.** A deterministic, clearly synthetic fixture tests execution logic; it is not used in statistical inference.
 
-The report is a descriptive academic analysis, not a trading or clinical recommendation.
+## Reusable modules
+
+```r
+options(kalshi.functions_only = TRUE)
+source("Final_Project_Code.R")
+# Read-only public API; these require network access.
+markets <- fetch_kalshi_markets(series_tickers = "KXANITOCABTAGENE")
+book <- fetch_orderbook("KXANITOCABTAGENE-27-Y")
+tape <- fetch_trades("KXANITOCABTAGENE-27-Y",
+                    as.numeric(Sys.time() - 3600), as.numeric(Sys.time()))
+# For an ongoing research-only book recording:
+# collect_orderbooks(markets$ticker[markets$status == "active"],
+#                    repetitions = 60, interval_seconds = 30)
+```
+
+Use saved snapshots and trade tape, joined by ticker to event ticker, and a vetted catalyst calendar with event_ticker, known_at, coverage_until, catalyst_time (UTC ISO strings), source_url. A missing catalyst_time means an explicitly reviewed no-catalyst period only when coverage_until extends beyond the next 48 hours. Unverified or missing events are blocked. Save multiple rows sharing the review timestamp for multiple scheduled catalysts. No actual event date may be retrospectively treated as a known schedule.
+
+```r
+# books must have parsed schema from parse_orderbook() / fetch_orderbook(),
+# plus event_ticker; tape follows trade_row() schema.
+# calendar <- read_catalyst_calendar("data/catalyst_calendar.csv")
+# replay <- run_replay(books, tape, calendar, strategy="maker",
+#                      bankroll=10000, event_cap=.02, total_cap=.10)
+# print(replay$metrics); print(replay$plot)
+```
+
+`run_replay(..., strategy="fade")` isolates the fade strategy. With both, fade has priority when both rules fire. The engine simulates OCO cancellation with no latency, assumes strict trade-through plus known aggressor direction as necessary but not sufficient evidence of a fill, limits fill quantity to 25% of a print, and marks open risk conservatively at observed bid less fees/slippage (zero if stale). Taker exits use full displayed top-level depth; there is no assumed hidden liquidity. Optional `settlements` tibble columns ticker, time (known settlement timestamp UTC), result ("yes"/"no") trigger zero-or-one payouts. No settlement is imputed. Optional `fee_schedule` tibble columns ticker, taker_mult, maker_mult apply verified per-ticker multipliers; default normal maker = 0 and taker multiplier = 1. Default whole-cent fees per fill are conservative; set rounding=.0001 for July 2026 centicent position-cost convention, check official [fees](https://kalshi.com/fee-schedule). Gross PnL is execution-price PnL before fees (slippage already reflected); drag is total fees / positive gross closed PnL, otherwise N/A. Sharpe is annualized from daily marked returns, not individual fill returns. No orders are transmitted.
+
+Further work: collect much longer contemporaneous books/trades and public catalyst definitions, validate out-of-sample by event and time, model latency and queue priority, verify fee rules and tick size, and stress test adverse selection. Research only.

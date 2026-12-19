@@ -1,0 +1,17 @@
+{
+  "selection": "Highest total candle-volume contract per event, then top 12 such contracts; retrospective descriptive sample",
+  "tickers": [
+    "KXIVONESCIMAB-27-Y",
+    "KXNEWDRUGAPPLICATIONCMPS-360-26DEC01",
+    "KXFDAAPPROVALDATECMPS-360-27JAN01",
+    "KXCYTISINICLINE-26-DN",
+    "KXNEWDRUGAPPBEAM-RIST-26OCT01",
+    "KXSAROGLITAZAR-27-Y",
+    "KXROFLUMILAST-26-FA",
+    "KXNEWDRUGAPPNTLA-LONV-26OCT01",
+    "KXBREPOCITINIB-27-Y",
+    "KXIBERDOMIDE-27-Y",
+    "KXIFINATAMAB-27-Y",
+    "KXGEDATOLISIB-26-FA"
+  ]
+}
