@@ -1,0 +1,467 @@
+---
+title: "Trading Activity and Liquidity in Kalshi’s Biotech Prediction Markets"
+author: "Noah Varghese | njv5322"
+date: "December 19, 2026"
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    pdf-engine: xelatex
+    geometry: margin=0.74in
+    fontsize: 10pt
+    colorlinks: true
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+## Research question
+
+**Across Kalshi's biotech events in 2026, are events with more trading activity associated with narrower quoted bid-ask spreads?**
+
+Biotech companies face substantial uncertainty around drug approvals, regulatory filings, and clinical trials. Kalshi's exchange lists event contracts tied to these milestones. Its market data offer an opportunity to study how activity relates to liquidity: the spread is the lowest quoted sell price minus the highest quoted buy price. A narrower spread indicates a smaller gap between counterparties. I examine the relationship between daily contract volume and the closing YES bid-ask spread. The goal is to describe observed market behavior, not to predict a medical outcome or recommend trades.
+
+The population studied is Kalshi's publicly discoverable, Biotech-tagged series with contracts and daily candle data during March 24–December 18, 2026 (UTC). The analysis includes both active and finalized binary contracts, not just markets that reached settlement.
+
+## Data sources
+
+All three datasets were originally published by **KalshiEX LLC** through its public Trade API and accessed December 19, 2026. The raw JSON files are included in the repository. For market and candlestick downloads, the original response objects are preserved inside a list with the exact request URL.
+
+- **Biotech series metadata:** the [Get Series List](https://docs.kalshi.com/api-reference/market/get-series-list) endpoint, `GET /series?tags=Biotech`. One record is a series (a template for related events); its string identifier, title, category, and tags define the eligible population. This is a snapshot on the access date.
+- **Market contract metadata:** [Get Markets](https://docs.kalshi.com/api-reference/market/get-markets) and [Get Historical Markets](https://docs.kalshi.com/api-reference/historical/get-historical-markets), requested for each eligible series. One record is one binary contract. The market ticker and event ticker identify its contract and underlying event; opening and closing timestamps are UTC. Contracts span March 2026 through later scheduled expiration dates; only observations through December 18, 2026 are analyzed.
+- **Daily market candlesticks:** [Batch Get Market Candlesticks](https://docs.kalshi.com/api-reference/market/batch-get-market-candlesticks) and [Get Historical Market Candlesticks](https://docs.kalshi.com/api-reference/historical/get-historical-market-candlesticks). Each record is one 1,440-minute market period. YES closing bid and ask are dollars per contract (0–1); volume is the number of contracts traded, including fractional contracts. The actual period-end timestamps span March 25–December 18, 2026. These data measure the spread and activity directly.
+
+Base URL: <https://external-api.kalshi.com/trade-api/v2>. The series data identify the population, market data identify the events and operating dates, and candles measure liquidity and volume. Exact request URLs and raw results are in the repository.
+
+```{r}
+#| label: import
+#| results: hide
+# ---- import ----
+# Install the one analysis package if it is not already available.
+if (!requireNamespace("jsonlite", quietly = TRUE)) {
+  install.packages("jsonlite", repos = "https://cloud.r-project.org")
+}
+library(jsonlite)
+
+# Find the data folder even if RStudio starts in another working directory.
+# This supports Rscript, source(), Quarto, and a project opened in RStudio.
+script_dirs <- character()
+for (frame in sys.frames()) {
+  if (is.character(frame$ofile) && length(frame$ofile) == 1 &&
+      file.exists(frame$ofile)) {
+    script_dirs <- c(script_dirs, dirname(normalizePath(frame$ofile)))
+  }
+}
+file_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
+if (length(file_arg) && file.exists(sub("^--file=", "", file_arg[1]))) {
+  script_dirs <- c(script_dirs, dirname(normalizePath(
+    sub("^--file=", "", file_arg[1]))))
+}
+if (interactive() && requireNamespace("rstudioapi", quietly = TRUE) &&
+    rstudioapi::isAvailable()) {
+  editor_path <- tryCatch(rstudioapi::getSourceEditorContext()$path,
+                          error = function(e) "")
+  if (length(editor_path) == 1 && nzchar(editor_path) && file.exists(editor_path)) {
+    script_dirs <- c(script_dirs, dirname(normalizePath(editor_path)))
+  }
+}
+roots <- unique(c(rev(script_dirs), getwd()))
+data_candidates <- unique(c(Sys.getenv("KALSHI_DATA_DIR", unset = ""),
+                            file.path(roots, "data"),
+                            file.path(roots, "Final_Project", "data")))
+has_data <- function(d) {
+  nzchar(d) &&
+    all(file.exists(file.path(d, c("kalshi_biotech_series.json",
+                                   "kalshi_market_responses.json")))) &&
+    any(file.exists(file.path(d, c("kalshi_daily_candlesticks.json.gz",
+                                   "kalshi_daily_candlesticks.json"))))
+}
+matches <- data_candidates[vapply(data_candidates, has_data, logical(1))]
+if (length(matches) == 0) {
+  stop(paste0("Project data files not found. Download and extract the full ",
+              "Final_Project folder, including its data directory. ",
+              "Then source Final_Project_Code.R from that folder, or set ",
+              "Sys.setenv(KALSHI_DATA_DIR = \"/path/to/data\")."),
+       call. = FALSE)
+}
+data_dir <- normalizePath(matches[1])
+candles_path <- file.path(data_dir, "kalshi_daily_candlesticks.json.gz")
+if (!file.exists(candles_path)) {
+  candles_path <- file.path(data_dir, "kalshi_daily_candlesticks.json")
+}
+
+# API responses contain nested lists. Use helpers to handle nulls and
+# the different field names in the live and historical candle endpoints.
+get_field <- function(x, key, alternative = NULL) {
+  value <- x[[key]]
+  if (is.null(value) && !is.null(alternative)) value <- x[[alternative]]
+  if (is.null(value) || length(value) == 0) return(NA)
+  value
+}
+as_num <- function(x) as.numeric(x)
+as_chr <- function(x) as.character(x)
+parse_time <- function(x) {
+  as.POSIXct(x, format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC")
+}
+row_bind <- function(rows) do.call(rbind, rows)
+
+series_raw <- fromJSON(file.path(data_dir, "kalshi_biotech_series.json"),
+                       simplifyVector = FALSE)$series
+markets_raw <- fromJSON(file.path(data_dir, "kalshi_market_responses.json"),
+                        simplifyVector = FALSE)
+candles_raw <- fromJSON(if (endsWith(candles_path, ".gz")) gzfile(candles_path) else candles_path,
+                        simplifyVector = FALSE)
+
+series <- row_bind(lapply(series_raw, function(s) {
+  data.frame(series_ticker = s$ticker,
+             series_title = s$title,
+             category = s$category,
+             biotech_tag = "Biotech" %in% unlist(s$tags))
+}))
+
+market_rows <- list()
+for (query in markets_raw) {
+  for (page in query$pages) {
+    for (m in page$response$markets) {
+      market_rows[[length(market_rows) + 1]] <- data.frame(
+        ticker = m$ticker,
+        event_ticker = m$event_ticker,
+        series_ticker = query$series_ticker,
+        market_title = m$title,
+        market_type = m$market_type,
+        status = m$status,
+        open_time = parse_time(m$open_time),
+        close_time = parse_time(m$close_time),
+        source_endpoint = query$endpoint
+      )
+    }
+  }
+}
+markets <- row_bind(market_rows)
+
+candle_rows <- list()
+for (query in candles_raw) {
+  if (is.null(query$response)) stop("Missing candlestick API response")
+  # Batch live response lists multiple markets; each archived response
+  # contains one ticker. Normalize the two response formats.
+  market_list <- query$response$markets
+  if (is.null(market_list)) {
+    market_list <- list(list(market_ticker = query$response$ticker,
+                             candlesticks = query$response$candlesticks))
+  }
+  for (market in market_list) {
+    for (candle in market$candlesticks) {
+      candle_rows[[length(candle_rows) + 1]] <- data.frame(
+        ticker = market$market_ticker,
+        end_ts = as_num(candle$end_period_ts),
+        volume = as_num(get_field(candle, "volume_fp", "volume")),
+        bid = as_num(get_field(candle$yes_bid, "close_dollars", "close")),
+        ask = as_num(get_field(candle$yes_ask, "close_dollars", "close"))
+      )
+    }
+  }
+}
+candles <- row_bind(candle_rows)
+candles$period_end <- as.POSIXct(candles$end_ts, origin = "1970-01-01",
+                               tz = "UTC")
+
+# Inspect dimensions, variable types, missing values, keys and categories.
+print(dim(series))
+print(dim(markets))
+print(dim(candles))
+str(series)
+str(markets)
+str(candles)
+print(colSums(is.na(series)))
+print(colSums(is.na(markets)))
+print(colSums(is.na(candles)))
+print(table(series$category, useNA = "ifany"))
+print(table(markets$market_type, markets$status, useNA = "ifany"))
+print(summary(candles[c("volume", "bid", "ask")]))
+```
+
+```{r}
+#| label: clean
+#| results: hide
+# ---- clean ----
+# Remove the test series if present. Two series have no returned contracts.
+stopifnot(!anyDuplicated(series$series_ticker))
+eligible_series <- subset(series, biotech_tag &
+                            toupper(trimws(series_title)) != "TEST")
+stopifnot(nrow(eligible_series) == length(unique(
+  vapply(markets_raw, function(x) x$series_ticker, character(1)))))
+stopifnot(all(markets$series_ticker %in% eligible_series$series_ticker))
+
+# One market may be present on both the live and archive endpoints.
+# Verify duplicate key fields agree, then prefer the archive copy.
+duplicate_market_count <- sum(duplicated(markets$ticker))
+duplicate_market_rows <- markets[duplicated(markets$ticker) |
+                                   duplicated(markets$ticker, fromLast = TRUE), ]
+if (nrow(duplicate_market_rows) > 0) {
+  for (ticker in unique(duplicate_market_rows$ticker)) {
+    d <- duplicate_market_rows[duplicate_market_rows$ticker == ticker, ]
+    stopifnot(length(unique(d$event_ticker)) == 1,
+              length(unique(d$series_ticker)) == 1,
+              length(unique(d$open_time)) == 1,
+              length(unique(d$close_time)) == 1,
+              length(unique(d$market_type)) == 1,
+              length(unique(d$status)) == 1)
+  }
+}
+markets_clean <- markets[order(markets$source_endpoint), ]
+markets_clean <- markets_clean[!duplicated(markets_clean$ticker), ]
+stopifnot(all(markets_clean$market_type == "binary"),
+          all(markets_clean$status %in% c("active", "finalized")),
+          all(markets_clean$close_time > markets_clean$open_time))
+
+# Join market metadata to series metadata on series ticker (many-to-one).
+market_series <- merge(markets_clean, eligible_series,
+                       by = "series_ticker", all.x = TRUE)
+stopifnot(nrow(market_series) == nrow(markets_clean),
+          !anyNA(market_series$series_title))
+
+# Join daily candle observations to contracts on unique market ticker.
+# A candle is one contract-period; each contract can have many candles.
+duplicate_candle_count <- sum(duplicated(candles[c("ticker", "end_ts")]))
+stopifnot(duplicate_candle_count == 0)
+joined <- merge(candles, market_series, by = "ticker", all.x = TRUE)
+stopifnot(nrow(joined) == nrow(candles), !anyNA(joined$event_ticker))
+
+# Limit to the requested observation window and exclude partial open/close
+# days: require at least 24 hours since opening and quote before close.
+start <- as.POSIXct("2026-03-24 00:00:00", tz = "UTC")
+end <- as.POSIXct("2026-12-19 00:00:00", tz = "UTC")
+in_window <- joined$period_end >= start & joined$period_end < end
+full_day <- joined$period_end >= joined$open_time + 86400 &
+            joined$period_end < joined$close_time
+active <- joined[in_window & full_day, ]
+
+# Inspect missing values and impossible measurements, then require strict
+# interior bid and ask quotes. A boundary (0 or 1 dollar) may represent an
+# absent side of the book; do not treat it as a measured two-sided spread.
+missing_measurements <- sum(!complete.cases(active[c("bid", "ask", "volume")]))
+impossible <- with(active, !is.finite(bid) | !is.finite(ask) |
+                      !is.finite(volume) | volume < 0 |
+                      bid < 0 | ask > 1 | ask < bid)
+impossible_count <- sum(impossible, na.rm = TRUE)
+boundary <- with(active, bid <= 0 | ask >= 1)
+boundary_count <- sum(boundary & !impossible, na.rm = TRUE)
+keep <- complete.cases(active[c("bid", "ask", "volume")]) &
+        !impossible & !boundary
+valid <- active[keep, ]
+valid$spread_cents <- round(100 * (valid$ask - valid$bid), 4)
+zero_volume_days <- sum(valid$volume == 0)
+stopifnot(nrow(valid) > 0, all(valid$spread_cents >= 0))
+
+# Aggregate by event so related contracts do not count as independent
+# observations. Each event is weighted equally in the regression.
+event_stats <- row_bind(lapply(split(valid, valid$event_ticker), function(d) {
+  data.frame(
+    event_ticker = d$event_ticker[1],
+    series_title = d$series_title[1],
+    contracts = length(unique(d$ticker)),
+    contract_days = nrow(d),
+    avg_volume = mean(d$volume),
+    median_spread = median(d$spread_cents)
+  )
+}))
+rownames(event_stats) <- NULL
+event_stats$log_volume <- log2(1 + event_stats$avg_volume)
+stopifnot(!anyDuplicated(event_stats$event_ticker),
+          sum(event_stats$contract_days) == nrow(valid))
+
+record_counts <- data.frame(
+  Stage = c("Series returned", "Biotech series queried (excluding test)",
+            "Market records returned", "Unique binary contracts",
+            "Daily candlesticks returned", "Joined candle observations",
+            "Within window, after 24h and before market close",
+            "Valid two-sided quote days", "Events in final model"),
+  Records = c(nrow(series), nrow(eligible_series), nrow(markets),
+              nrow(markets_clean), nrow(candles), nrow(joined), nrow(active),
+              nrow(valid), nrow(event_stats))
+)
+print(record_counts)
+print(summary(event_stats[c("contracts", "contract_days",
+                            "avg_volume", "median_spread")]))
+```
+
+
+{{< pagebreak >}}
+
+## Data preparation and exploratory analysis
+
+I imported and flattened the three JSON datasets into data frames. The extracted series, market and candle tables have respectively `r nrow(series)` × `r ncol(series)`, `r nrow(markets)` × `r ncol(markets)`, and `r nrow(candles)` × `r ncol(candles)` rows and columns. The identifiers and categories are character variables, the price and volume fields are numeric, the tag flag is logical, and timestamps are UTC date-time variables.
+
+```{r}
+#| label: record-counts
+knitr::kable(record_counts, col.names = c("Preparation stage", "Records"),
+             align = c("l", "r"), format = "pipe")
+```
+
+One test series was excluded; two other eligible series returned no contracts. There was one overlapping market record in the live and archive endpoints; I verified key fields agreed and kept the archive copy. All returned contracts were binary, with valid active/finalized status categories. There were no duplicate candle keys and no missing values in the selected inputs. I joined contracts to series by series ticker, then candles to contracts by market ticker. Both joins preserved the expected row counts, and no candle lost its match.
+
+I excluded 112 periods ending less than 24 hours after opening or at/after the contract's close (also enforcing the study window), and 80 periods with a boundary quote of zero or one dollar, which may indicate a missing side of the order book. No negative volume or crossed/invalid quotes remained. I retained `r format(zero_volume_days, big.mark=",")` zero-volume days with valid two-sided quotes: low activity is meaningful. An event can have several related contracts, so I summarized each event by its mean volume and median closing spread across its usable contract-days. This avoids treating thousands of repeated observations as independent.
+
+
+```{r}
+#| label: model
+#| results: hide
+# ---- model ----
+# Outcome: event median closing bid-ask spread (US cents).
+# Predictor: log2(1 + mean contract volume per usable contract-day).
+# The log transformation reduces the skew of trading activity.
+model <- lm(median_spread ~ log_volume, data = event_stats)
+model_summary <- summary(model)
+slope <- unname(coef(model)["log_volume"])
+slope_ci <- confint(model)["log_volume", ]
+p_value <- model_summary$coefficients["log_volume", "Pr(>|t|)"]
+r_squared <- model_summary$r.squared
+spearman <- cor(event_stats$avg_volume, event_stats$median_spread,
+                method = "spearman")
+
+# Sensitivity: find the most influential event using Cook's distance.
+# Keep it in the main regression; report what happens if it is left out.
+cooks <- cooks.distance(model)
+influential <- which.max(cooks)
+sensitivity_model <- lm(median_spread ~ log_volume,
+                        data = event_stats[-influential, ])
+sensitivity_slope <- unname(coef(sensitivity_model)["log_volume"])
+sensitivity_ci <- confint(sensitivity_model)["log_volume", ]
+
+print(model_summary)
+print(confint(model))
+print(spearman)
+print(event_stats[influential, ])
+print(summary(sensitivity_model))
+print(sensitivity_ci)
+```
+
+```{r}
+#| label: plotting
+#| results: hide
+# ---- plotting ----
+# Base R plotting functions: same figures in the report and standalone code.
+blue <- "#1F6681"
+ink <- "#153B4A"
+gray <- "#64748B"
+highlight <- "#B85C38"
+
+plot_distributions <- function() {
+  old <- par(mfrow = c(1, 2), mar = c(4.2, 4.0, 2.3, 0.8),
+             mgp = c(2.45, 0.68, 0), las = 1)
+  on.exit(par(old))
+  hist(event_stats$avg_volume, breaks = 9, col = blue, border = "white",
+       main = "Trading activity", xlab = "Mean volume per contract-day",
+       ylab = "Number of events", cex.main = 1.05)
+  hist(event_stats$median_spread, breaks = seq(0, 15, by = 1),
+       col = blue, border = "white", main = "Quoted spread",
+       xlab = "Median spread (US cents)", ylab = "Number of events",
+       cex.main = 1.05)
+}
+plot_relationship <- function() {
+  old <- par(mar = c(4.5, 4.4, 1.2, 1), mgp = c(2.6, 0.7, 0), las = 1)
+  on.exit(par(old))
+  plot(median_spread ~ log_volume, data = event_stats,
+       xlab = "log2(1 + mean contract-day volume)", ylab = "Median spread (US cents)",
+       pch = 19, cex = 1.05, col = adjustcolor(blue, alpha.f = 0.83),
+       ylim = c(0, max(event_stats$median_spread) + 1.5))
+  grid(col = "#DCE3E6")
+  x <- seq(min(event_stats$log_volume), max(event_stats$log_volume), length.out = 100)
+  pred <- predict(model, newdata = data.frame(log_volume = x), interval = "confidence")
+  polygon(c(x, rev(x)), c(pred[, "lwr"], rev(pred[, "upr"])),
+          col = adjustcolor(blue, alpha.f = 0.16), border = NA)
+  lines(x, pred[, "fit"], col = ink, lwd = 2)
+  points(event_stats$log_volume, event_stats$median_spread,
+         pch = 19, col = blue, cex = 0.90)
+  points(event_stats$log_volume[influential], event_stats$median_spread[influential],
+         col = highlight, pch = 19, cex = 1.2)
+  legend("bottomleft", c("OLS fit", "95% confidence band", "Most influential event"),
+         col = c(ink, adjustcolor(blue, alpha.f = 0.25), highlight),
+         lty = c(1, NA, NA), pch = c(NA, 15, 19),
+         lwd = c(2, NA, NA), bty = "n", cex = 0.75)
+}
+plot_diagnostics <- function() {
+  old <- par(mfrow = c(1, 2), mar = c(4.2, 4.1, 2.2, 0.9),
+             mgp = c(2.5, 0.65, 0), las = 1)
+  on.exit(par(old))
+  plot(fitted(model), residuals(model),
+       xlab = "Fitted spread (cents)", ylab = "Residual (cents)",
+       main = "Residuals vs. fitted", pch = 19, col = blue, cex.main = 1)
+  abline(h = 0, lty = 2, col = gray)
+  points(fitted(model)[influential], residuals(model)[influential],
+         pch = 19, col = highlight)
+  qqnorm(rstandard(model), pch = 19, col = blue,
+         main = "Normal Q-Q", xlab = "Theoretical quantiles",
+         ylab = "Standardized residuals", cex.main = 1)
+  qqline(rstandard(model), col = gray, lty = 2)
+}
+```
+
+```{r}
+#| label: fig-distributions
+#| fig-width: 7
+#| fig-pos: H
+#| fig-height: 2.35
+#| fig-cap: "Distributions across the 28 events."
+plot_distributions()
+```
+
+Volume is strongly right-skewed (median 33.2, range 1.0–268.5 contracts per contract-day). Median event spreads are concentrated around 6–7 cents (overall median 6.5 cents); a few are as low as 1 cent and one reaches 14 cents. This motivates a log transform of the volume predictor and checking for influential events.
+
+
+{{< pagebreak >}}
+
+## Do higher-volume events have narrower spreads?
+
+I fit an ordinary least-squares regression with event median closing spread (US cents) as the outcome and log2(1 + mean volume) as the predictor. The logarithm reduces volume skew and makes a one-unit increase equivalent to doubling one-plus-volume. A simple linear model directly tests the direction and strength of the relationship without overfitting the small sample of 28 events. Every event has equal weight.
+
+```{r}
+#| label: fig-relationship
+#| fig-width: 7
+#| fig-pos: H
+#| fig-height: 3.5
+#| fig-cap: "Each point is an event; line and band show the fitted mean and its 95% confidence interval."
+plot_relationship()
+```
+
+```{r}
+#| label: fit-summary
+coef_table <- data.frame(
+  Term = c("Intercept", "log2(1 + mean volume)"),
+  Estimate = round(coef(model), 3),
+  "95% CI lower" = round(confint(model)[, 1], 3),
+  "95% CI upper" = round(confint(model)[, 2], 3),
+  "p-value" = format.pval(model_summary$coefficients[, 4], digits = 3),
+  check.names = FALSE, row.names = NULL
+)
+knitr::kable(coef_table, format = "pipe", align = "lrrrr")
+```
+
+The estimated slope is `r sprintf("%.2f", slope)` cents (95% CI: `r sprintf("%.2f", slope_ci[1])` to `r sprintf("%.2f", slope_ci[2])`; p = `r sprintf("%.3f", p_value)`). In context, doubling one-plus-average daily volume is associated with a spread about 0.24 cents narrower, but the interval spans zero and includes a modest positive association. The model explains only `r sprintf("%.1f%%", 100*r_squared)` of the variation in median spreads. Thus, the full-sample evidence is weak, and differences in volume alone do not explain liquidity well.
+
+
+{{< pagebreak >}}
+
+## Model suitability and sensitivity
+
+```{r}
+#| label: fig-diagnostics
+#| fig-width: 7
+#| fig-pos: H
+#| fig-height: 2.65
+#| fig-cap: "Residual behavior and normal Q-Q plot for the full-sample regression."
+plot_diagnostics()
+```
+
+The residuals show a large positive residual and several negative residuals, while the Q-Q plot departs from normality in the tails. This suggests the linear model is useful as a descriptive summary but classical p-values and confidence intervals should be interpreted cautiously. The distribution is discrete and the sample is small; the patterns are not consistent with perfectly normal errors. Also, related drug milestones can occur in different events, so event-level grouping improves but does not guarantee independence.
+
+Cook's distance identifies the KT-621 Week 16 EASI-75 clinical-efficacy event as most influential. It had 268.5 mean contracts per contract-day, a 14-cent median spread, five related contracts, and only 25 usable contract-days. Its unusually high spread and volume may reflect event design and uncertainty, not a data mistake. I retained it in the primary analysis. Removing it for a **sensitivity check only** changes the slope to `r sprintf("%.2f", sensitivity_slope)` cents (95% CI: `r sprintf("%.2f", sensitivity_ci[1])` to `r sprintf("%.2f", sensitivity_ci[2])`), demonstrating that the conclusion is sensitive to this one event. The rank correlation is also negative (Spearman correlation = `r sprintf("%.2f", spearman)`), but neither check replaces the full-sample result.
+
+## Conclusion
+
+In this sample of 28 biotech events, higher activity was associated with slightly narrower spreads on average, but there is not clear evidence of a consistent linear relationship. The effect is small, imprecise and influenced by a single high-volume event. This is a useful finding: trading volume alone is not sufficient to characterize quoted liquidity in these life-sciences markets.
+
+The study has limitations. It covers only Kalshi's Biotech-tagged markets during the observation window and excludes periods without clearly two-sided quotes. A daily closing spread is a snapshot, not an intraday average or measure of book depth. Event complexity, time remaining before the decision, contract price levels and market-maker activity may affect both volume and spread; they are not controlled for. Different events also have different observation lengths. The results are observational, so they cannot establish causality or be generalized to every prediction market. A larger sample spanning more biotech events and intraday quote histories would help evaluate the relationship further.
+
+**Reproducibility:** The repository contains the raw API responses, this Quarto source, and an equivalent standalone R script. See the README for local rendering instructions and source definitions.
